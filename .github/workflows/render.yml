@@ -1,0 +1,130 @@
+name: Render mua dep
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames:
+        description: Frames per job (at most 20 jobs are used)
+        default: '100'
+permissions:
+  contents: read
+  actions: write
+env:
+  TOTAL_FRAMES: '1032'
+  FPS: '30'
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q -o project.zip
+      - name: Check files
+        run: |
+          set -euo pipefail
+          for f in dep.html dep.js dep_sets.js faces.js pose.js stickrig.js post.js render.cjs package-lock.json film/dep_words.json film/VN-Black.ttf film/Baloo.ttf film/voice_mix.m4a media/poster.jpg assets/rigs/Xbot.glb; do
+            [ -s "project/$f" ] || { echo "::error::missing project/$f"; exit 1; }
+          done
+      - id: p
+        name: Split frames
+        env:
+          CHUNK: ${{ inputs.chunk_frames }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, math, os
+          n = int(os.environ['TOTAL_FRAMES']); c = max(int(os.environ['CHUNK'] or 100), math.ceil(n / 20), 2)
+          print('matrix=' + json.dumps({'include': [{'i': f'{k:03d}', 'a': a, 'b': min(n, a + c)} for k, a in enumerate(range(0, n, c))]}))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q -o project.zip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg; }
+          google-chrome --version
+          npm ci --prefix project --no-audit --no-fund
+      - name: Render frames ${{ matrix.a }}-${{ matrix.b }}
+        env:
+          A: ${{ matrix.a }}
+          B: ${{ matrix.b }}
+          I: ${{ matrix.i }}
+        run: |
+          set -uo pipefail
+          mkdir -p chunks logs
+          M=$(( (A + B) / 2 )); [ "$M" -gt "$A" ] || M=$B
+          node project/render.cjs "$A" "$M" "chunks/c_${I}_0.mp4" > logs/0.log 2>&1 & P0=$!
+          P1=''
+          if [ "$M" -lt "$B" ]; then node project/render.cjs "$M" "$B" "chunks/c_${I}_1.mp4" > logs/1.log 2>&1 & P1=$!; fi
+          R=0
+          wait "$P0" || R=1
+          if [ -n "$P1" ]; then wait "$P1" || R=1; fi
+          for l in logs/*.log; do echo "== $l"; tail -n 25 "$l"; done
+          [ "$R" = 0 ] || { echo '::error::a render process failed, see the log above'; exit 1; }
+          N=0
+          for f in chunks/*.mp4; do N=$(( N + $(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of default=nk=1:nw=1 "$f") )); done
+          [ "$N" = $(( B - A )) ] || { echo "::error::expected $(( B - A )) frames, got $N"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.i }}
+          path: chunks/*.mp4
+          if-no-files-found: error
+          retention-days: 1
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q -o project.zip
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+      - name: Join chunks and add the sound
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg; }
+          mkdir -p final
+          (cd chunks && ls c_*.mp4 | sort | sed "s/.*/file '&'/" > list.txt)
+          ffmpeg -v error -y -f concat -safe 0 -i chunks/list.txt -c copy joined.mp4
+          count() { ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of default=nk=1:nw=1 "$1"; }
+          N=$(count joined.mp4)
+          [ "$N" = "$TOTAL_FRAMES" ] || { echo "::error::expected $TOTAL_FRAMES frames, got $N"; exit 1; }
+          OUT=final/mua_dep_tren_mai_ton.mp4
+          ffmpeg -v error -y -i joined.mp4 -i project/film/voice_mix.m4a -map 0:v -map 1:a -c:v libx264 -preset slow -crf 17 -pix_fmt yuv420p -c:a copy -movflags +faststart "$OUT"
+          if [ "$(stat -c %s "$OUT")" -gt 30000000 ]; then
+            ffmpeg -v error -y -i joined.mp4 -c:v libx264 -preset slow -b:v 6500k -pass 1 -an -f null /dev/null
+            ffmpeg -v error -y -i joined.mp4 -i project/film/voice_mix.m4a -map 0:v -map 1:a -c:v libx264 -preset slow -b:v 6500k -pass 2 -pix_fmt yuv420p -c:a copy -movflags +faststart "$OUT"
+          fi
+          F=$(count "$OUT"); ls -l final; ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,duration -of compact "$OUT"
+          [ $(( F > TOTAL_FRAMES ? F - TOTAL_FRAMES : TOTAL_FRAMES - F )) -le 2 ] || echo "::warning::final video has $F frames, expected $TOTAL_FRAMES"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: video
+          path: final/*.mp4
+          if-no-files-found: warn
+      - name: Delete the chunk artifacts
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.name | startswith("chunk-")) | .id' |
+            while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done
